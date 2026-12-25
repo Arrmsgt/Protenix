@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import os
 import random
 
@@ -19,6 +20,16 @@ import numpy as np
 import torch
 
 from protenix.utils import torch_backend
+
+
+def derive_seed(base_seed: int, *parts: object) -> int:
+    """Derive a stable 63-bit seed from a base seed and string/number parts."""
+    h = hashlib.sha256()
+    h.update(str(int(base_seed)).encode("utf-8"))
+    for part in parts:
+        h.update(b"\x00")
+        h.update(str(part).encode("utf-8"))
+    return int.from_bytes(h.digest()[:8], "little") & 0x7FFFFFFFFFFFFFFF
 
 
 def seed_everything(seed, deterministic):

@@ -190,3 +190,12 @@ def supports_tf32() -> bool:
 def supports_sdp_kernel() -> bool:
     """``torch.backends.cuda.sdp_kernel`` context manager only exists on CUDA."""
     return cuda_available() and hasattr(torch.backends.cuda, "sdp_kernel")
+
+
+def supports_fast_strided_copy() -> bool:
+    """Whether ``copy_``/dtype-cast between differently-strided tensors stays on device.
+
+    On SDAA such a copy is implemented as a host round-trip (DtoH + HtoD), so
+    callers should avoid the in-place/chunked variants that rely on it.
+    """
+    return device_type() != "sdaa"

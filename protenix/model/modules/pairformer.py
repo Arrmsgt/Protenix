@@ -816,6 +816,7 @@ class MSAModule(nn.Module):
         triangle_attention: str = "torch",
         inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
+        msa_generator: Optional[torch.Generator] = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -865,6 +866,7 @@ class MSAModule(nn.Module):
                 else self.msa_configs["test_lowerb"]
             ),
             strategy=self.msa_configs["strategy"],
+            generator=msa_generator,
         )
         # pylint: disable=E1102
         if not self.training and z.shape[-2] > 2000:

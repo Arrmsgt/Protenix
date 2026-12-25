@@ -46,6 +46,7 @@ from protenix.model.modules.primitives import LinearNoBias
 from protenix.model.triangular.layers import LayerNorm
 from protenix.model.utils import simple_merge_dict_list
 from protenix.utils import torch_backend
+from protenix.utils.seed import derive_seed
 from protenix.utils.logger import get_logger
 from protenix.utils.permutation.permutation import SymmetricPermutation
 from protenix.utils.torch_utils import autocasting_disable_decorator
@@ -177,6 +178,7 @@ class Protenix(nn.Module):
         chunk_size: Optional[int] = None,
         mc_dropout: bool = False,
         mc_dropout_rate: float = 0.4,
+        msa_generator: Optional[torch.Generator] = None,
     ) -> tuple[torch.Tensor, ...]:
         """
         The forward pass from the input to pairformer output
@@ -265,6 +267,7 @@ class Protenix(nn.Module):
                         triangle_attention=self.configs.triangle_attention,
                         inplace_safe=inplace_safe,
                         chunk_size=chunk_size,
+                        msa_generator=msa_generator,
                     )
                 else:
                     if self.template_embedder.n_blocks > 0:
@@ -285,6 +288,7 @@ class Protenix(nn.Module):
                         triangle_attention=self.configs.triangle_attention,
                         inplace_safe=inplace_safe,
                         chunk_size=chunk_size,
+                        msa_generator=msa_generator,
                     )
                 s = s_init + self.linear_no_bias_s(self.layernorm_s(s))
                 s, z = self.pairformer_stack(
@@ -366,6 +370,7 @@ class Protenix(nn.Module):
         N_model_seed: int = 1,
         symmetric_permutation: SymmetricPermutation = None,
         mc_dropout_apply_rate: float = 0.4,
+        sample_seed: Optional[int] = None,
     ) -> tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, Any]]:
         """
         Main inference loop (multiple model seeds) for the Alphafold3 model.
@@ -384,13 +389,27 @@ class Protenix(nn.Module):
         Returns:
             tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, Any]]: Prediction, log, and time dictionaries.
         """
+        # SDAA: inplace path relies on strided-dst copies which go through host.
+        if not torch_backend.supports_fast_strided_copy():
+            inplace_safe = False
         # For backward compatibility, if N_model_seed > 1, process multiple seeds here
         # But in evaluation mode, this should be handled externally
         if N_model_seed > 1 and mode in ["inference"]:
             pred_dicts = []
             log_dicts = []
             time_trackers = []
-            for _ in range(N_model_seed):
+            for model_seed_idx in range(N_model_seed):
+                loop_seed = (
+                    derive_seed(sample_seed, "model_seed", model_seed_idx)
+                    if sample_seed is not None
+                    else None
+                )
+                mc_dropout = (
+                    random.Random(derive_seed(loop_seed, "mc_dropout")).random()
+                    < mc_dropout_apply_rate
+                    if loop_seed is not None
+                    else random.random() < mc_dropout_apply_rate
+                )
                 pred_dict, log_dict, time_tracker = self._main_inference_loop(
                     input_feature_dict=(
                         copy.deepcopy(input_feature_dict)
@@ -403,7 +422,8 @@ class Protenix(nn.Module):
                     inplace_safe=inplace_safe,
                     chunk_size=chunk_size,
                     symmetric_permutation=symmetric_permutation,
-                    mc_dropout=random.random() < mc_dropout_apply_rate,
+                    mc_dropout=mc_dropout,
+                    sample_seed=loop_seed,
                 )
                 pred_dicts.append(pred_dict)
                 log_dicts.append(log_dict)
@@ -431,6 +451,12 @@ class Protenix(nn.Module):
             return all_pred_dict, all_log_dict, all_time_dict
         else:
             # Single seed inference - delegate to _main_inference_loop
+            mc_dropout = (
+                random.Random(derive_seed(sample_seed, "mc_dropout")).random()
+                < mc_dropout_apply_rate
+                if sample_seed is not None
+                else random.random() < mc_dropout_apply_rate
+            )
             return self._main_inference_loop(
                 input_feature_dict=input_feature_dict,
                 label_dict=label_dict,
@@ -439,7 +465,8 @@ class Protenix(nn.Module):
                 inplace_safe=inplace_safe,
                 chunk_size=chunk_size,
                 symmetric_permutation=symmetric_permutation,
-                mc_dropout=random.random() < mc_dropout_apply_rate,
+                mc_dropout=mc_dropout,
+                sample_seed=sample_seed,
             )
 
     def _get_dynamic_chunk_size(self, N_token: int) -> Optional[int]:
@@ -479,6 +506,7 @@ class Protenix(nn.Module):
         chunk_size: Optional[int] = 4,
         symmetric_permutation: SymmetricPermutation = None,
         mc_dropout: bool = False,
+        sample_seed: Optional[int] = None,
     ) -> tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, Any]]:
         """
         Main inference loop (single model seed) for the Alphafold3 model.
@@ -487,6 +515,9 @@ class Protenix(nn.Module):
         Returns:
             tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, Any]]: Prediction, log, and time dictionaries.
         """
+        # SDAA: inplace path relies on strided-dst copies which go through host.
+        if not torch_backend.supports_fast_strided_copy():
+            inplace_safe = False
         step_st = time.time()
         N_token = input_feature_dict["residue_index"].shape[-1]
 
@@ -502,12 +533,35 @@ class Protenix(nn.Module):
         pred_dict = {}
         time_tracker = {}
 
+        msa_generator = None
+        diffusion_generator = None
+        rotation_rng = None
+        if sample_seed is not None:
+            sample_device = input_feature_dict["residue_index"].device
+            msa_device = (
+                input_feature_dict["msa"].device
+                if "msa" in input_feature_dict
+                else sample_device
+            )
+            # torch.randperm: SDAA rejects an SDAA generator and requires a CPU
+            # generator even for SDAA tensors ("Expected a 'cpu' generator device
+            # but found 'sdaa:0'"); CUDA requires a generator matching the tensor.
+            msa_gen_device = (
+                torch.device("cpu") if msa_device.type == "sdaa" else msa_device
+            )
+            msa_generator = torch.Generator(device=msa_gen_device)
+            msa_generator.manual_seed(derive_seed(sample_seed, "msa_subsample"))
+            diffusion_generator = torch.Generator(device=sample_device)
+            diffusion_generator.manual_seed(derive_seed(sample_seed, "diffusion"))
+            rotation_rng = np.random.default_rng(derive_seed(sample_seed, "rotation"))
+
         s_inputs, s, z = self.get_pairformer_output(
             input_feature_dict=input_feature_dict,
             N_cycle=N_cycle,
             inplace_safe=inplace_safe,
             chunk_size=chunk_size,
             mc_dropout=mc_dropout,
+            msa_generator=msa_generator,
         )
 
         keys_to_delete = []
@@ -574,6 +628,8 @@ class Protenix(nn.Module):
             noise_schedule=noise_schedule,
             inplace_safe=inplace_safe,
             enable_efficient_fusion=self.enable_efficient_fusion,
+            generator=diffusion_generator,
+            rotation_rng=rotation_rng,
         )
 
         step_diffusion = time.time()
@@ -859,6 +915,7 @@ class Protenix(nn.Module):
         symmetric_permutation: SymmetricPermutation = None,
         disable_inplace: bool = False,
         mc_dropout_apply_rate: float = 0.4,
+        sample_seed: Optional[int] = None,
     ) -> tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, Any]]:
         """
         Forward pass of the Alphafold3 model.
@@ -913,6 +970,7 @@ class Protenix(nn.Module):
                 N_model_seed=self.N_model_seed,
                 symmetric_permutation=None,
                 mc_dropout_apply_rate=mc_dropout_apply_rate,
+                sample_seed=sample_seed,
             )
             log_dict.update({"time": time_tracker})
         elif mode == "eval":

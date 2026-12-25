@@ -193,3 +193,56 @@ LAYERNORM_TYPE=torch protenix pred \
 
 > 如需 MSA：先执行 `protenix msa --input <input.json> --out_dir <out> --msa_server_mode protenix`，
 > 再以 `--use_msa True` 预测。
+
+
+---
+
+## 8. 历史记录
+
+### 20261217
+
+| 类别 | 改动项 | 改动前 | 改动后 |
+|------|--------|--------|--------|
+| 性能优化 | 三角乘 `a.std()`/`b.std()`（`triangular.py`） | bf16 推理下仍无条件计算并重复调用，触发 device→host 同步 | 移入 `is_fp16_enabled()` 分支并复用；600 token 单模块 230.95→67.25 ms（3.44×） |
+| 性能优化 | 跨步写回（`utils/torch_backend.py`、`model/protenix.py`） | SDAA 上 `inplace_safe=True` 跨步写回退化为 host 中转，147 token DtoH 946 次 | 新增 `supports_fast_strided_copy()`，SDAA 强制 `inplace_safe=False`（CUDA 路径不变）；DtoH 946→112 次（−88%），forward 9.50→7.82 s |
+| 性能优化 | 两项合并端到端（7r6r+7pzb） | 2166.62 s | 1207.41 s（1.79×），CIF/summary JSON md5 逐字节一致 |
+| 正确性修复 | 样本级独立 RNG（`utils/seed.py`、`runner/inference.py`、`model/modules/pairformer.py`、`model/utils.py`、`model/generator.py`、`model/protenix.py`、`data/inference/infer_dataloader.py`） | 每 seed 只 seed 一次，MSA 子采样/扩散噪声/旋转/mc_dropout/featurize 共享全局 RNG，结果依赖输入顺序 | 新增 `derive_seed(base_seed, *parts)`（SHA-256），按 `(seed, sample_name)` 派生独立种子与 `torch.Generator`/`numpy.Generator`；正反序 CIF/JSON 逐字节一致、RMSD=0 |
+| 正确性修复 | generator 设备适配（`model/protenix.py`） | 统一按张量设备创建 generator | SDAA 用 CPU generator，CUDA 用张量设备 generator |
+
+### 20261224
+
+> 本轮无代码改动，为 SDAA vs CUDA（A100）性能/精度复核。配置：seed=101、N_cycle=10、N_sample=1、N_step=200、bf16；案例 7r6r（245 token / 2529 atom）、7pzb（600 token / 5222 atom），均带 MSA；精度用 PXmeter 评测。
+> 口径：① SDAA（仅 torch 接口）；② A100 torch 接口（与 SDAA 同接口）；③ A100 默认（cuequivariance + fast_layernorm + efficient_fusion + tf32）。
+
+**性能（Model forward time，秒）**
+
+| 案例 | SDAA (torch) | A100 torch 接口 | SDAA / A100 torch | A100 默认 (cueq) | SDAA / A100 默认 |
+|---|---:|---:|---:|---:|---:|
+| 7r6r (245 token) | 254.39 | 13.46 | 18.90× | 17.92 | 14.20× |
+| 7pzb (600 token) | 966.98 | 48.41 | 19.97× | 24.68 | 39.18× |
+| 合计 forward | 1221.37 | 61.87 | 19.74× | 42.60 | 28.67× |
+| 作业总耗时 | 1230.63 | 71.40 | 17.24× | 53.14 | 23.16× |
+
+**精度（PXmeter）**
+
+| 案例 | 口径 | complex LDDT | bb LDDT | DockQ avg | 链 LDDT 均值 | 链 LDDT 最低 |
+|---|---|---:|---:|---:|---:|---:|
+| 7r6r | SDAA (torch) | 0.9299 | 0.9691 | 0.8433 | 0.9514 | 0.9048 |
+| 7r6r | A100 torch 接口 | 0.9279 | 0.9685 | 0.8258 | 0.9446 | 0.9040 |
+| 7r6r | A100 默认 (cueq) | 0.9278 | 0.9682 | 0.8255 | 0.9445 | 0.9040 |
+| 7pzb | SDAA (torch) | 0.8627 | 0.9324 | 0.8685 | 0.8829 | 0.8119 |
+| 7pzb | A100 torch 接口 | 0.8601 | 0.9306 | 0.8706 | 0.8847 | 0.8116 |
+| 7pzb | A100 默认 (cueq) | 0.8601 | 0.9307 | 0.8705 | 0.8844 | 0.8117 |
+
+**置信度指标**
+
+| 案例 | 口径 | pLDDT | pTM | ipTM |
+|---|---|---:|---:|---:|
+| 7r6r | SDAA (torch) | 90.1047 | 0.827062 | 0.912691 |
+| 7r6r | A100 torch 接口 | 90.0869 | 0.826819 | 0.914942 |
+| 7r6r | A100 默认 (cueq) | 90.0929 | 0.826821 | 0.915037 |
+| 7pzb | SDAA (torch) | 90.4070 | 0.945859 | 0.944098 |
+| 7pzb | A100 torch 接口 | 90.4899 | 0.944650 | 0.943082 |
+| 7pzb | A100 默认 (cueq) | 90.4769 | 0.944669 | 0.943070 |
+
+**结论**：三组口径精度一致（complex LDDT 最大差约 0.003，7r6r DockQ 最大差约 0.018，pLDDT 最大差约 0.08）；性能 SDAA 相对 A100 torch 慢 18.9–20.0×，相对 A100 默认短序列 14.2×、长序列 39.2×（A100 默认 cueq 在 7r6r 上反而比 torch 接口慢 1.33×，在 7pzb 上快 1.96×）。

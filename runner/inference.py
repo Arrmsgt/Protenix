@@ -37,7 +37,7 @@ from protenix.data.inference.infer_dataloader import get_inference_dataloader
 from protenix.model.protenix import Protenix
 from protenix.utils import torch_backend
 from protenix.utils.distributed import DIST_WRAPPER
-from protenix.utils.seed import seed_everything
+from protenix.utils.seed import derive_seed, seed_everything
 from protenix.utils.torch_utils import to_device
 from protenix.web_service.dependency_url import URL
 
@@ -208,7 +208,11 @@ class InferenceRunner(object):
 
     # Adapted from runner.train.AF3Trainer.evaluate
     @torch.no_grad()
-    def predict(self, data: Mapping[str, Mapping[str, Any]]) -> dict[str, torch.Tensor]:
+    def predict(
+        self,
+        data: Mapping[str, Mapping[str, Any]],
+        sample_seed: int | None = None,
+    ) -> dict[str, torch.Tensor]:
         """
         Run model prediction on the provided data.
 
@@ -238,6 +242,7 @@ class InferenceRunner(object):
                 label_dict=None,
                 mode="inference",
                 mc_dropout_apply_rate=self.configs.mc_dropout_apply_rate,
+                sample_seed=sample_seed,
             )
 
         return prediction
@@ -568,6 +573,8 @@ def infer_predict(runner: InferenceRunner, configs: Any) -> None:
     t0_start = time.time()
     for seed in seeds:
         seed_everything(seed=seed, deterministic=configs.deterministic)
+        if hasattr(dataloader, "dataset"):
+            dataloader.dataset.base_seed = seed
         t1_start = time.time()
         for batch in dataloader:
             sample_name = "unknown"
@@ -594,7 +601,8 @@ def infer_predict(runner: InferenceRunner, configs: Any) -> None:
                 )
                 new_configs = update_inference_configs(configs, data["N_token"].item())
                 runner.update_model_configs(new_configs)
-                prediction = runner.predict(data)
+                sample_seed = derive_seed(seed, sample_name)
+                prediction = runner.predict(data, sample_seed=sample_seed)
                 
                 # Regularize the C-terminal carboxyl oxygens (O / OXT) of each
                 # polymer chain: the O<->OXT substructure-permutation symmetry can

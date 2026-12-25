@@ -14,6 +14,7 @@
 
 from typing import Any, Callable, Optional
 
+import numpy as np
 import torch
 
 from protenix.model.utils import centre_random_augmentation
@@ -140,6 +141,8 @@ def sample_diffusion(
     attn_chunk_size: Optional[int] = None,
     enable_efficient_fusion: bool = False,
     guidance_configs: Optional[dict[str, Any]] = None,
+    generator: Optional[torch.Generator] = None,
+    rotation_rng: Optional[np.random.Generator] = None,
 ) -> torch.Tensor:
     """Implements Algorithm 18 in AF3.
     It performances denoising steps from time 0 to time T.
@@ -190,7 +193,10 @@ def sample_diffusion(
         # init noise
         # [..., N_sample, N_atom, 3]
         x_l = noise_schedule[0] * torch.randn(
-            size=(*batch_shape, chunk_n_sample, N_atom, 3), device=device, dtype=dtype
+            size=(*batch_shape, chunk_n_sample, N_atom, 3),
+            device=device,
+            dtype=dtype,
+            generator=generator,
         )  # NOTE: set seed in distributed training
 
         for step_i, (c_tau_last, c_tau) in enumerate(
@@ -198,7 +204,12 @@ def sample_diffusion(
         ):
             # [..., N_sample, N_atom, 3]
             x_l = (
-                centre_random_augmentation(x_input_coords=x_l, N_sample=1)
+                centre_random_augmentation(
+                    x_input_coords=x_l,
+                    N_sample=1,
+                    generator=generator,
+                    rotation_rng=rotation_rng,
+                )
                 .squeeze(dim=-3)
                 .to(dtype)
             )
@@ -210,7 +221,7 @@ def sample_diffusion(
 
             delta_noise_level = torch.sqrt(t_hat**2 - c_tau_last**2)
             x_noisy = x_l + noise_scale_lambda * delta_noise_level * torch.randn(
-                size=x_l.shape, device=device, dtype=dtype
+                size=x_l.shape, device=device, dtype=dtype, generator=generator
             )
 
             # 2. Denoise from x_{t_hat} to x_{c_tau}

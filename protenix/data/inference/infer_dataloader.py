@@ -15,11 +15,13 @@
 import json
 import logging
 import os
+import random
 import time
 import traceback
 import warnings
 from typing import Any, Mapping
 
+import numpy as np
 import torch
 from biotite.structure import AtomArray
 from torch.utils.data import DataLoader, Dataset, DistributedSampler
@@ -31,6 +33,7 @@ from protenix.data.template.template_featurizer import InferenceTemplateFeaturiz
 from protenix.data.template.template_utils import TemplateHitFeaturizer
 from protenix.data.utils import data_type_transform, make_dummy_feature
 from protenix.utils.distributed import DIST_WRAPPER
+from protenix.utils.seed import derive_seed
 from protenix.utils.torch_utils import collate_fn_identity, dict_to_tensor
 
 logger = logging.getLogger(__name__)
@@ -281,6 +284,12 @@ class InferenceDataset(Dataset):
             single_sample_dict = self.inputs[index]
             sample_name = single_sample_dict["name"]
             logger.info(f"Featurizing {sample_name}...")
+
+            base_seed = getattr(self, "base_seed", None)
+            if base_seed is not None:
+                feat_seed = derive_seed(base_seed, sample_name, "featurize")
+                random.seed(feat_seed)
+                np.random.seed(feat_seed & 0xFFFFFFFF)
 
             data, atom_array, _ = self.process_one(
                 single_sample_dict=single_sample_dict

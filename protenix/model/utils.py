@@ -33,6 +33,8 @@ def centre_random_augmentation(
     centre_only: bool = False,
     mask: Optional[torch.Tensor] = None,
     eps: float = 1e-12,
+    generator: Optional[torch.Generator] = None,
+    rotation_rng: Optional[np.random.Generator] = None,
 ) -> torch.Tensor:
     """Implements Algorithm 19 in AF3
 
@@ -76,12 +78,12 @@ def centre_random_augmentation(
     # Generate N_augment (rot, trans) pairs
     batch_size_shape = x_input_coords.shape[:-3]
     rot_matrix_random = (
-        uniform_random_rotation(N_sample=N_augment)
+        uniform_random_rotation(N_sample=N_augment, random_state=rotation_rng)
         .to(device)
         .reshape(*batch_size_shape, N_sample, 3, 3)
     ).detach()  # [..., N_sample, 3, 3]
     trans_random = s_trans * torch.randn(
-        size=(*batch_size_shape, N_sample, 3), device=device
+        size=(*batch_size_shape, N_sample, 3), device=device, generator=generator
     )  # [..., N_sample, 3]
     x_augment_coords = (
         rot_vec_mul(
@@ -96,7 +98,9 @@ def centre_random_augmentation(
 
 
 # Comment: Rotation.random is not supported by torch.compile()
-def uniform_random_rotation(N_sample: int = 1) -> torch.Tensor:
+def uniform_random_rotation(
+    N_sample: int = 1, random_state: Optional[np.random.Generator] = None
+) -> torch.Tensor:
     """Generate random rotation matrices with scipy.spatial.transform.Rotation
 
     Args:
@@ -106,7 +110,7 @@ def uniform_random_rotation(N_sample: int = 1) -> torch.Tensor:
         torch.Tensor: N_sample rot matrics
             [N_sample, 3, 3]
     """
-    rotation = Rotation.random(num=N_sample)
+    rotation = Rotation.random(num=N_sample, random_state=random_state)
     rot_matrix = torch.from_numpy(rotation.as_matrix()).float()  # [N_sample, 3, 3]
     return rot_matrix
 
@@ -293,6 +297,7 @@ def sample_indices(
     device: torch.device = torch.device("cpu"),
     lower_bound: int = 1,
     strategy: str = "random",
+    generator: Optional[torch.Generator] = None,
 ) -> torch.Tensor:
     """Sample msa indices k from uniform[1,n]
 
@@ -304,9 +309,20 @@ def sample_indices(
         torch.Tensor: the sampled indices k
     """
     assert strategy in ["random", "topk"]
-    sample_size = torch.randint(low=min(lower_bound, n), high=n + 1, size=(1,)).item()
+    if generator is None:
+        sample_size = torch.randint(
+            low=min(lower_bound, n), high=n + 1, size=(1,)
+        ).item()
+    else:
+        sample_size = torch.randint(
+            low=min(lower_bound, n),
+            high=n + 1,
+            size=(1,),
+            device=generator.device,
+            generator=generator,
+        ).item()
     if strategy == "random":
-        indices = torch.randperm(n=n, device=device)[:sample_size]
+        indices = torch.randperm(n=n, device=device, generator=generator)[:sample_size]
     if strategy == "topk":
         indices = torch.arange(sample_size, device=device)
     return indices
@@ -318,6 +334,7 @@ def sample_msa_feature_dict_random_without_replacement(
     cutoff: int = 512,
     lower_bound: int = 1,
     strategy: str = "random",
+    generator: Optional[torch.Generator] = None,
 ) -> dict[str, torch.Tensor]:
     """Sample a dict of MSA features randomly without replacement.
 
@@ -337,6 +354,7 @@ def sample_msa_feature_dict_random_without_replacement(
         device=feat_dict["msa"].device,
         lower_bound=lower_bound,
         strategy=strategy,
+        generator=generator,
     )
     if cutoff > 0:
         indices = indices[:cutoff]

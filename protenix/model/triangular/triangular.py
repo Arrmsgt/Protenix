@@ -545,11 +545,12 @@ class TriangleMultiplicativeUpdate(BaseTriangleMultiplicativeUpdate):
 
             # Prevents overflow of torch.matmul in combine projections in
             # reduced-precision modes
-            a_std = a.std()
-            b_std = b.std()
-            if is_fp16_enabled() and a_std != 0.0 and b_std != 0.0:
-                a = a / a.std()
-                b = b / b.std()
+            if is_fp16_enabled():
+                a_std = a.std()
+                b_std = b.std()
+                if a_std != 0.0 and b_std != 0.0:
+                    a = a / a_std
+                    b = b / b_std
 
             if is_fp16_enabled():
                 with torch.amp.autocast(torch_backend.device_type(), enabled=False):
